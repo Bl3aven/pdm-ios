@@ -1,0 +1,82 @@
+name: build-ios
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Inject token
+        env:
+          PDM_TOKEN: ${{ secrets.PDM_TOKEN }}
+        run: |
+          cat > Sources/Defaults.swift <<EOF
+          import Foundation
+
+          enum Defaults {
+              static let server = "wss://pdm.mat1concept.com/ws"
+              static let target = "ios"
+              static let token = "${PDM_TOKEN}"
+          }
+          EOF
+
+      - name: Install xcodegen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Build device (unsigned)
+        run: |
+          set -o pipefail
+          xcodebuild -project PdmAgent.xcodeproj -scheme PdmAgent -configuration Release \
+            -sdk iphoneos -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build 2>&1 | tail -8
+          mkdir -p Payload
+          cp -R build/Build/Products/Release-iphoneos/PdmAgent.app Payload/
+          zip -qry PdmAgent-ios-1.0.0-unsigned.ipa Payload
+          ls -lh PdmAgent-ios-1.0.0-unsigned.ipa
+          shasum -a 256 PdmAgent-ios-1.0.0-unsigned.ipa
+
+      - name: Build simulator
+        run: |
+          set -o pipefail
+          xcodebuild -project PdmAgent.xcodeproj -scheme PdmAgent -configuration Debug \
+            -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' \
+            -derivedDataPath build-sim build 2>&1 | tail -5
+
+      - name: Simulator E2E against PDM server
+        env:
+          PDM_ADMIN_TOKEN: ${{ secrets.PDM_ADMIN_TOKEN }}
+        run: |
+          DEV=$(xcrun simctl list devices available | grep -m1 "iPhone" | sed -E 's/.*\(([0-9A-F-]{36})\).*/\1/')
+          echo "simulateur: $DEV"
+          xcrun simctl boot "$DEV" || true
+          xcrun simctl bootstatus "$DEV" -b
+          xcrun simctl install "$DEV" build-sim/Build/Products/Debug-iphonesimulator/PdmAgent.app
+          xcrun simctl launch "$DEV" com.mat1concept.pdmagentios
+          ok=0
+          for i in $(seq 1 12); do
+            sleep 5
+            T=$(curl -s -H "Authorization: Bearer $PDM_ADMIN_TOKEN" https://pdm.mat1concept.com/api/targets)
+            echo "targets[$i]: $T"
+            case "$T" in *'"ios"'*) ok=1; break;; esac
+          done
+          if [ "$ok" != "1" ]; then echo "ECHEC: cible ios non connectee"; exit 1; fi
+          echo "--- exec __ping"
+          curl -s -X POST -H "Authorization: Bearer $PDM_ADMIN_TOKEN" -H "Content-Type: application/json" \
+            -d '{"target_id":"ios","cmd":"__ping","timeout_s":20}' https://pdm.mat1concept.com/api/exec; echo
+          echo "--- exec __info"
+          curl -s -X POST -H "Authorization: Bearer $PDM_ADMIN_TOKEN" -H "Content-Type: application/json" \
+            -d '{"target_id":"ios","cmd":"__info","timeout_s":20}' https://pdm.mat1concept.com/api/exec; echo
+          echo "--- exec commande shell (doit echouer proprement)"
+          curl -s -X POST -H "Authorization: Bearer $PDM_ADMIN_TOKEN" -H "Content-Type: application/json" \
+            -d '{"target_id":"ios","cmd":"uname -a","timeout_s":20}' https://pdm.mat1concept.com/api/exec; echo
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PdmAgent-ios-ipa
+          path: PdmAgent-ios-1.0.0-unsigned.ipa
