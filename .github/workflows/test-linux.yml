@@ -1,9 +1,0 @@
-name: test-linux
-on:
-  workflow_dispatch:
-jobs:
-  t:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - run: echo hello && uname -a
